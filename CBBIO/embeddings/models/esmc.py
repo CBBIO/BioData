@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, cast
+from typing import Any, Dict, List, Mapping, Sequence, cast
 
 import torch
 import torch.nn as nn
@@ -445,6 +446,114 @@ class _EsmcLmHead(nn.Sequential):
         )
 
 
+_BIOHUB_LAYER_RE = re.compile(r"^esmc\.layers\.(\d+)\.")
+_LM_HEAD_RENAMES = {
+    "lm_head.dense.weight": "lm_head.0.weight",
+    "lm_head.dense.bias": "lm_head.0.bias",
+    "lm_head.layer_norm.weight": "lm_head.2.weight",
+    "lm_head.layer_norm.bias": "lm_head.2.bias",
+    "lm_head.decoder.weight": "lm_head.3.weight",
+    "lm_head.decoder.bias": "lm_head.3.bias",
+}
+
+
+def detect_esmc_checkpoint_layout(state_dict: Mapping[str, Any]) -> str:
+    """Return ``"legacy"`` (``esmc.transformer.blocks.*``), ``"biohub_v2"`` (``esmc.layers.*``) or ``"unknown"``."""
+    keys = list(state_dict.keys())
+    if any(k.startswith("esmc.transformer.blocks.") for k in keys):
+        return "legacy"
+    if any(_BIOHUB_LAYER_RE.match(k) for k in keys):
+        return "biohub_v2"
+    return "unknown"
+
+
+def convert_esmc_checkpoint_state_dict(state_dict: Mapping[str, Any]) -> Dict[str, Any]:
+    """Convert an ESM-C checkpoint state dict to the key layout of the local ``_PureEsmcBackbone``.
+
+    Biohub re-uploaded ESM-C checkpoints (Hugging Face revisions from 2026-09-14) with separate
+    ``q_proj``/``k_proj``/``v_proj`` and ``gate_proj``/``up_proj`` matrices and Llama-style names.
+    The local backbone packs Q/K/V into ``layernorm_qkv.weight`` and gate/up into ``ffn.fc1_weight``
+    (SwiGLU applies ``silu`` to the first half). Legacy checkpoints are returned unchanged.
+    """
+    import torch  # type: ignore
+
+    layout = detect_esmc_checkpoint_layout(state_dict)
+    if layout == "legacy":
+        return dict(state_dict)
+    if layout != "biohub_v2":
+        raise EmbeddingBackendError("Unrecognised ESM-C checkpoint layout; refusing to load an uninitialised model.")
+    out: Dict[str, Any] = {}
+    layers = sorted({int(m.group(1)) for m in (_BIOHUB_LAYER_RE.match(k) for k in state_dict) if m})
+    for i in layers:
+        src = f"esmc.layers.{i}."
+        dst = f"esmc.transformer.blocks.{i}."
+        attn = src + "self_attn."
+        out[dst + "attn.layernorm_qkv.layer_norm_weight"] = state_dict[src + "input_layernorm.weight"]
+        out[dst + "attn.layernorm_qkv.layer_norm_bias"] = state_dict[src + "input_layernorm.bias"]
+        out[dst + "attn.layernorm_qkv.weight"] = torch.cat(
+            [state_dict[attn + "q_proj.weight"], state_dict[attn + "k_proj.weight"], state_dict[attn + "v_proj.weight"]], dim=0
+        )
+        out[dst + "attn.q_ln.weight"] = state_dict[attn + "q_norm.weight"]
+        out[dst + "attn.k_ln.weight"] = state_dict[attn + "k_norm.weight"]
+        out[dst + "attn.out_proj.weight"] = state_dict[attn + "o_proj.weight"]
+        out[dst + "ffn.layer_norm_weight"] = state_dict[src + "post_attention_layernorm.weight"]
+        out[dst + "ffn.layer_norm_bias"] = state_dict[src + "post_attention_layernorm.bias"]
+        out[dst + "ffn.fc1_weight"] = torch.cat(
+            [state_dict[src + "mlp.gate_proj.weight"], state_dict[src + "mlp.up_proj.weight"]], dim=0
+        )
+        out[dst + "ffn.fc2_weight"] = state_dict[src + "mlp.down_proj.weight"]
+    out["esmc.embed.weight"] = state_dict["esmc.embed_tokens.weight"]
+    out["esmc.transformer.norm.weight"] = state_dict["esmc.norm.weight"]
+    for old, new in _LM_HEAD_RENAMES.items():
+        if old in state_dict:
+            out[new] = state_dict[old]
+    return out
+
+
+def load_esmc_checkpoint_into_model(model: Any, state_dict: Mapping[str, Any]) -> str:
+    """Load an ESM-C checkpoint (either layout) into a local model; raise if any backbone weight is missing.
+
+    Returns the detected checkpoint layout.
+    """
+    layout = detect_esmc_checkpoint_layout(state_dict)
+    converted = convert_esmc_checkpoint_state_dict(state_dict)
+    expected = model.state_dict()
+    backbone_keys = [k for k in expected if k.startswith("esmc.") and not k.endswith("._extra_state")]
+    missing = [k for k in backbone_keys if k not in converted]
+    if missing:
+        raise EmbeddingBackendError(
+            f"ESM-C checkpoint is missing {len(missing)} backbone weights (e.g. {missing[:3]}); "
+            "refusing to run with randomly initialised parameters."
+        )
+    bad_shapes = [k for k in converted if k in expected and tuple(converted[k].shape) != tuple(expected[k].shape)]
+    if bad_shapes:
+        raise EmbeddingBackendError(f"ESM-C checkpoint shape mismatch for {bad_shapes[:3]}.")
+    model.load_state_dict({k: v for k, v in converted.items() if k in expected}, strict=False)
+    return layout
+
+
+def _read_esmc_checkpoint(model_reference: str, from_pretrained_kwargs: Mapping[str, Any] | None) -> Dict[str, Any]:
+    """Read ``model.safetensors`` for an ESM-C checkpoint from a local directory or the Hugging Face cache/hub."""
+    import os
+    from safetensors.torch import load_file  # type: ignore
+
+    kwargs = dict(from_pretrained_kwargs or {})
+    if os.path.isdir(model_reference):
+        path = os.path.join(model_reference, "model.safetensors")
+    else:
+        from huggingface_hub import hf_hub_download  # type: ignore
+
+        path = hf_hub_download(
+            repo_id=model_reference,
+            filename="model.safetensors",
+            revision=kwargs.get("revision"),
+            cache_dir=kwargs.get("cache_dir"),
+            token=kwargs.get("token"),
+            local_files_only=bool(kwargs.get("local_files_only", False)),
+        )
+    return load_file(path)
+
+
 class EsmcPostprocessor(HfEsmPostprocessor):
     """Postprocessing for ESM-C outputs without pooling."""
 
@@ -531,6 +640,14 @@ class EsmcEmbeddingGenerator(HfEsmEmbeddingGenerator):
         )
         if self.model_metadata.parameters is not None:
             self.model_metadata.parameters["layer_indexing"] = "hf_hidden_states_0_is_embedding_esmc_layers_skip_embedding"
+        hf_model = getattr(self.model, "model", None)
+        if model is None and isinstance(getattr(hf_model, "esmc", None), _PureEsmcBackbone):
+            # transformers silently random-initialises weights whose names do not match; reload them explicitly.
+            layout = load_esmc_checkpoint_into_model(
+                hf_model, _read_esmc_checkpoint(model_reference, from_pretrained_kwargs)
+            )
+            if self.model_metadata.parameters is not None:
+                self.model_metadata.parameters["checkpoint_layout"] = layout
 
     def generate(
         self,
