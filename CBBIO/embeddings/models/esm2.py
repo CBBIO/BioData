@@ -75,6 +75,7 @@ class Esm2EmbeddingGenerator(HfEsmEmbeddingGenerator):
     ]
     MAX_SEQUENCE_LENGTH = 1024
     SUPPORTED_POOLERS = ("none", "mean", "cls")
+    _mean_pool_in_model_dtype = True
 
     def __init__(
         self,
