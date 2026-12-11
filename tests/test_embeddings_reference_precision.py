@@ -2,11 +2,12 @@
 
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
 from CBBIO import GenerationInput, Generator
+from CBBIO.embeddings.models import esmc
 
 
 @pytest.mark.parametrize("family", ["prott5", "prostt5", "ankh3"])
@@ -48,10 +49,23 @@ def test_masked_pooling_keeps_reference_fp16_rounding() -> None:
     assert result.records[0].embedding == pytest.approx((residues.sum(dim=0) / 3).tolist(), rel=0, abs=0)
 
 
-def test_esmc_600m_cuda_rounds_weights_before_inference(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_esmc_600m_cuda_converts_checkpoint_before_rounding(monkeypatch: pytest.MonkeyPatch) -> None:
     model = Mock()
     model.config = SimpleNamespace(d_model=1152, n_layers=36, num_hidden_layers=36)
     model.bfloat16.return_value = model
+
+    class FakeBackbone:
+        pass
+
+    model.esmc = FakeBackbone()
+    checkpoint = object()
+    steps = Mock()
+    steps.attach_mock(model.bfloat16, "bfloat16")
+    steps.attach_mock(model.float, "float")
+    steps.load_checkpoint.return_value = "biohub_v2"
+    monkeypatch.setattr(esmc, "_PureEsmcBackbone", FakeBackbone)
+    monkeypatch.setattr(esmc, "_read_esmc_checkpoint", lambda *args: checkpoint)
+    monkeypatch.setattr(esmc, "load_esmc_checkpoint_into_model", steps.load_checkpoint)
     monkeypatch.setitem(
         sys.modules,
         "transformers",
@@ -64,6 +78,6 @@ def test_esmc_600m_cuda_rounds_weights_before_inference(monkeypatch: pytest.Monk
 
     generator = Generator(model_class="esmc", device="cuda:0")
 
-    model.bfloat16.assert_called_once_with()
-    model.float.assert_called_once_with()
+    assert steps.mock_calls == [call.load_checkpoint(model, checkpoint), call.bfloat16(), call.float()]
+    assert generator.model_metadata.parameters["checkpoint_layout"] == "biohub_v2"
     assert generator.model_metadata.parameters["precision_policy"] == "bf16_rounded_fp32_with_bf16_autocast"
