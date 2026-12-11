@@ -92,8 +92,12 @@ PGPASSWORD=secret psql -h localhost -U biodata -d biodata -f sql/schema.sql
 
 ### 3. Restore a dataset (optional)
 
+For the current FANTASIA reference database, download the [GOA November 2026 multilayer backup from Zenodo](https://doi.org/10.5281/zenodo.25086406) and restore it with `pg_restore`. It is intended for FANTASIA Full 4.2.0 with PIS 3.2.1; regenerate query embeddings created with earlier versions. The archive contains four layers per model: final layer (0), two blocks before final (1), 75% depth (2), and 50% depth (3). Older 2025 backups remain available for reproducing runs with the matching earlier code.
+
 ```bash
-PGPASSWORD=secret pg_restore -h localhost -U biodata -d biodata /path/to/BioData.backup
+wget -O fantasia-goa-2026-11-multilayer.backup \
+  'https://zenodo.org/records/25086406/files/fantasia-goa-2026-11-multilayer.backup?download=1'
+PGPASSWORD=secret pg_restore -h localhost -U biodata -d biodata fantasia-goa-2026-11-multilayer.backup
 ```
 
 ---
