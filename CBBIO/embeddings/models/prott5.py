@@ -135,12 +135,13 @@ class ProtT5ModelAdapter(ModelAdapter):
         device: str = "cpu",
         dtype: Any | None = None,
         dtype_name: str | None = None,
+        _retain_token_axis: bool = False,
     ) -> None:
         self.model = model
         self.device = str(device)
         self.dtype = dtype
         self.dtype_name = dtype_name
-        self._retain_token_axis = False
+        self._retain_token_axis = _retain_token_axis
         move_model_to_device(self.model, device=self.device, dtype=self.dtype, dtype_name=self.dtype_name)
         eval_fn = getattr(self.model, "eval", None)
         if callable(eval_fn):
@@ -304,8 +305,8 @@ class ProtT5EmbeddingGenerator(EmbeddingGenerator):
             # Preserve the mixed precision selected by Transformers during checkpoint loading.
             dtype=resolved_torch_dtype if model is not None else None,
             dtype_name=resolved_dtype_name if model is not None else None,
+            _retain_token_axis=True,
         )
-        model_adapter._retain_token_axis = True
         super().__init__(
             model_reference=model_reference,
             preprocessor=ProtT5Preprocessor(),

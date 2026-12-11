@@ -6,7 +6,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from CBBIO import GenerationInput, Generator
+from CBBIO import EsmcEmbeddingGenerator, GenerationInput, Generator
 from CBBIO.embeddings.models import esmc
 
 
@@ -79,5 +79,8 @@ def test_esmc_600m_cuda_converts_checkpoint_before_rounding(monkeypatch: pytest.
     generator = Generator(model_class="esmc", device="cuda:0")
 
     assert steps.mock_calls == [call.load_checkpoint(model, checkpoint), call.bfloat16(), call.float()]
-    assert generator.model_metadata.parameters["checkpoint_layout"] == "biohub_v2"
-    assert generator.model_metadata.parameters["precision_policy"] == "bf16_rounded_fp32_with_bf16_autocast"
+    assert isinstance(generator, EsmcEmbeddingGenerator)
+    parameters = generator.model_metadata.parameters
+    assert parameters is not None
+    assert parameters["checkpoint_layout"] == "biohub_v2"
+    assert parameters["precision_policy"] == "bf16_rounded_fp32_with_bf16_autocast"
