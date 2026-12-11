@@ -202,6 +202,13 @@ class EsmcModelAdapter(ModelAdapter):
         self.available_layer_count = available_layer_count
         self._use_cuda_autocast = False
 
+    def prepare_reference_cuda_precision(self) -> None:
+        """Match the ESM-C 600M CUDA precision used to build the FANTASIA reference."""
+        # The SDK rounds the weights and rotary frequencies to BF16 on CUDA.
+        # PIS promotes them to FP32 again before the SDK runs BF16 autocast.
+        self.model.bfloat16().float()
+        self._use_cuda_autocast = True
+
     def infer(self, tokens: Any, *, layer_index: int | Sequence[int] | None = None) -> Any:
         """Run Hugging Face ESM-C inference and return transformer-layer states."""
         if not isinstance(tokens, dict):
@@ -663,10 +670,7 @@ class EsmcEmbeddingGenerator(HfEsmEmbeddingGenerator):
             and not {"dtype", "torch_dtype", "device_map", "quantization_config"}.intersection(from_pretrained_kwargs or {})
         )
         if use_reference_precision:
-            # The SDK rounds the 600M weights and rotary frequencies to BF16 on CUDA.
-            # PIS promotes them to FP32 again before the SDK runs BF16 autocast.
-            adapter.model.bfloat16().float()
-            adapter._use_cuda_autocast = True
+            adapter.prepare_reference_cuda_precision()
             # The reference SDK executes ESM-C one sequence at a time.
             self._infer_one_sequence_at_a_time = True
             if model_parameters is not None:
