@@ -875,8 +875,20 @@ class IndexManager:
             for query_id, protein_ids in protein_ids_by_query.items()
             if str(query_id) in query_vectors
         }
+        empty_query_ids = [query_id for query_id, candidate_ids in candidate_ids_by_query.items() if not candidate_ids]
+        candidate_ids_by_query = {
+            query_id: candidate_ids for query_id, candidate_ids in candidate_ids_by_query.items() if candidate_ids
+        }
         if not candidate_ids_by_query:
-            return {}
+            return {query_id: {} for query_id in empty_query_ids}
+        prepared_queries: dict[str, Any] = {}
+        for query_id in candidate_ids_by_query:
+            query = as_numpy_matrix([query_vectors[query_id]]).reshape(-1).astype(np.float16).astype(np.float64)
+            if int(query.shape[0]) != manifest.dimension:
+                raise SearchIndexError(
+                    f"Exact-store query dimension must be {manifest.dimension}, got {int(query.shape[0])}."
+                )
+            prepared_queries[query_id] = query
 
         all_candidate_ids = list(
             dict.fromkeys(
@@ -905,7 +917,7 @@ class IndexManager:
                 mode="r",
                 shape=(manifest.vector_count, manifest.dimension),
             )
-            distances_by_query: dict[str, dict[str, float]] = {}
+            distances_by_query: dict[str, dict[str, float]] = {query_id: {} for query_id in empty_query_ids}
             pending_query_ids: list[str] = []
             pending_candidate_ids = 0
             for query_id, candidate_ids in candidate_ids_by_query.items():
@@ -916,7 +928,7 @@ class IndexManager:
                     distances_by_query.update(
                         self._score_exact_store_candidate_group(
                             matrix,
-                            query_vectors,
+                            prepared_queries,
                             candidate_ids_by_query,
                             protein_row_indices,
                             pending_query_ids,
@@ -931,7 +943,7 @@ class IndexManager:
                 distances_by_query.update(
                     self._score_exact_store_candidate_group(
                         matrix,
-                        query_vectors,
+                        prepared_queries,
                         candidate_ids_by_query,
                         protein_row_indices,
                         pending_query_ids,
@@ -943,7 +955,7 @@ class IndexManager:
     @staticmethod
     def _score_exact_store_candidate_group(
         matrix: Any,
-        query_vectors: Mapping[str, Any],
+        prepared_queries: Mapping[str, Any],
         candidate_ids_by_query: Mapping[str, list[str]],
         protein_row_indices: Mapping[str, list[int]],
         query_ids: Iterable[str],
@@ -968,11 +980,7 @@ class IndexManager:
         vector_norms: Any = np.linalg.norm(vectors, axis=1) if metric == "cosine" else None
         distances_by_query: dict[str, dict[str, float]] = {}
         for query_id in query_id_values:
-            query = as_numpy_matrix([query_vectors[query_id]]).reshape(-1).astype(np.float16).astype(np.float64)
-            if int(query.shape[0]) != int(vectors.shape[1]):
-                raise SearchIndexError(
-                    f"Exact-store query dimension must be {int(vectors.shape[1])}, got {int(query.shape[0])}."
-                )
+            query = prepared_queries[query_id]
             candidate_ids = candidate_ids_by_query[query_id]
             candidate_row_positions = [
                 row_positions[row_index]
