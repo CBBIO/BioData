@@ -141,7 +141,11 @@ class Ankh3ModelAdapter(ModelAdapter):
         selected_layers: Dict[int, Any] = {}
         for idx in layer_indices:
             selected_layers[idx] = hidden_states[idx]
-        return {"layers": selected_layers, "sample_spans": sample_spans}
+        return {
+            "layers": selected_layers,
+            "sample_spans": sample_spans,
+            "pooling_mask_dtype": getattr(hidden_states[-1], "dtype", None),
+        }
 
     def available_layers(self) -> List[int] | None:
         """Return layer indices exposed by the ANKH3 model."""
@@ -172,6 +176,7 @@ class Ankh3EmbeddingGenerator(EmbeddingGenerator):
         DEFAULT_MODEL_NAME,
     ]
     SUPPORTED_POOLERS = ("none", "mean")
+    _mean_pool_in_model_dtype = True
 
     @classmethod
     def download(
@@ -214,6 +219,9 @@ class Ankh3EmbeddingGenerator(EmbeddingGenerator):
         resolved_tokenizer: Any | None = tokenizer
         resolved_model: Any | None = model
         resolved_dtype_name = normalize_torch_dtype_name(dtype)
+        checkpoint_dtype_name = resolved_dtype_name
+        if checkpoint_dtype_name is None and model is None and str(device).split(":", 1)[0] == "cuda":
+            checkpoint_dtype_name = "float16"
         resolved_torch_dtype = resolve_torch_dtype(resolved_dtype_name) if resolved_dtype_name is not None else None
 
         if resolved_tokenizer is None or resolved_model is None:
@@ -233,8 +241,8 @@ class Ankh3EmbeddingGenerator(EmbeddingGenerator):
                 config = cast(Any, AutoConfig).from_pretrained(model_reference)
                 setattr(config, "tie_word_embeddings", False)
                 model_kwargs: Dict[str, Any] = {"config": config}
-                if resolved_torch_dtype is not None:
-                    model_kwargs["torch_dtype"] = resolved_torch_dtype
+                if checkpoint_dtype_name is not None:
+                    model_kwargs["torch_dtype"] = resolve_torch_dtype(checkpoint_dtype_name)
                 resolved_model = cast(Any, T5EncoderModel).from_pretrained(
                     model_reference,
                     **model_kwargs,
@@ -247,8 +255,8 @@ class Ankh3EmbeddingGenerator(EmbeddingGenerator):
             "pooling": "none",
             "layer_indexing": "hf_native_0_is_first_hidden",
         }
-        if resolved_dtype_name is not None:
-            parameters["torch_dtype"] = resolved_dtype_name
+        if checkpoint_dtype_name is not None:
+            parameters["torch_dtype"] = checkpoint_dtype_name
 
         super().__init__(
             model_reference=model_reference,
@@ -257,8 +265,9 @@ class Ankh3EmbeddingGenerator(EmbeddingGenerator):
             model=Ankh3ModelAdapter(
                 resolved_model,
                 device=device,
-                dtype=resolved_torch_dtype,
-                dtype_name=resolved_dtype_name,
+                # Preserve the mixed precision selected by Transformers during checkpoint loading.
+                dtype=resolved_torch_dtype if model is not None else None,
+                dtype_name=resolved_dtype_name if model is not None else None,
             ),
             postprocessor=Ankh3Postprocessor(),
         )

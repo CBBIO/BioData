@@ -118,13 +118,16 @@ class ProstT5ModelAdapter(ModelAdapter):
         device: str = "cpu",
         dtype: Any | None = None,
         dtype_name: str | None = None,
+        _preserve_model_dtype: bool = False,
     ) -> None:
         self.model = model
         self.device = str(device)
         self.dtype = dtype
         self.dtype_name = dtype_name
 
-        if self.dtype is not None:
+        if _preserve_model_dtype:
+            move_model_to_device(self.model, device=self.device)
+        elif self.dtype is not None:
             move_model_to_device(self.model, device=self.device, dtype=self.dtype, dtype_name=self.dtype_name)
         else:
             to_fn = getattr(self.model, "to", None)
@@ -179,7 +182,11 @@ class ProstT5ModelAdapter(ModelAdapter):
         selected_layers: Dict[int, Any] = {}
         for user_idx, hf_idx in layer_indices:
             selected_layers[user_idx] = hidden_states[hf_idx]
-        return {"layers": selected_layers, "sample_spans": sample_spans}
+        return {
+            "layers": selected_layers,
+            "sample_spans": sample_spans,
+            "pooling_mask_dtype": getattr(hidden_states[-1], "dtype", None),
+        }
 
     def available_layers(self) -> List[int] | None:
         """Return layer indices exposed by the ProstT5 model."""
@@ -202,6 +209,7 @@ class ProstT5EmbeddingGenerator(EmbeddingGenerator):
     DEFAULT_MODEL_NAME = "Rostlab/ProstT5"
     FAMILY_MODELS = [DEFAULT_MODEL_NAME]
     SUPPORTED_POOLERS = ("none", "mean")
+    _mean_pool_in_model_dtype = True
 
     @classmethod
     def download(
@@ -243,6 +251,9 @@ class ProstT5EmbeddingGenerator(EmbeddingGenerator):
         resolved_tokenizer: Any | None = tokenizer
         resolved_model: Any | None = model
         resolved_dtype_name = normalize_torch_dtype_name(dtype)
+        checkpoint_dtype_name = resolved_dtype_name
+        if checkpoint_dtype_name is None and model is None and str(device).split(":", 1)[0] == "cuda":
+            checkpoint_dtype_name = "float16"
         resolved_torch_dtype = resolve_torch_dtype(resolved_dtype_name) if resolved_dtype_name is not None else None
 
         if resolved_tokenizer is None or resolved_model is None:
@@ -258,8 +269,8 @@ class ProstT5EmbeddingGenerator(EmbeddingGenerator):
             if resolved_model is None:
                 config = cast(Any, AutoConfig).from_pretrained(model_reference)
                 model_kwargs: Dict[str, Any] = {"config": config}
-                if resolved_torch_dtype is not None:
-                    model_kwargs["torch_dtype"] = resolved_torch_dtype
+                if checkpoint_dtype_name is not None:
+                    model_kwargs["torch_dtype"] = resolve_torch_dtype(checkpoint_dtype_name)
                 resolved_model = cast(Any, T5EncoderModel).from_pretrained(model_reference, **model_kwargs)
 
         parameters: Dict[str, Any] = {
@@ -270,8 +281,9 @@ class ProstT5EmbeddingGenerator(EmbeddingGenerator):
             "precision_policy": "float_on_cpu_half_on_gpu",
             "layer_indexing": "hf_native_0_is_first_hidden",
         }
+        if checkpoint_dtype_name is not None:
+            parameters["torch_dtype"] = checkpoint_dtype_name
         if resolved_dtype_name is not None:
-            parameters["torch_dtype"] = resolved_dtype_name
             parameters["precision_policy"] = "explicit_torch_dtype"
 
         super().__init__(
@@ -281,8 +293,10 @@ class ProstT5EmbeddingGenerator(EmbeddingGenerator):
             model=ProstT5ModelAdapter(
                 resolved_model,
                 device=device,
-                dtype=resolved_torch_dtype,
-                dtype_name=resolved_dtype_name,
+                # Preserve the mixed precision selected by Transformers during checkpoint loading.
+                dtype=resolved_torch_dtype if model is not None else None,
+                dtype_name=resolved_dtype_name if model is not None else None,
+                _preserve_model_dtype=model is None,
             ),
             postprocessor=ProstT5Postprocessor(),
         )

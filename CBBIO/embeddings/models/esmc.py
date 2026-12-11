@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Sequence, cast
 
@@ -199,6 +200,7 @@ class EsmcModelAdapter(ModelAdapter):
     def __init__(self, model: Any, *, available_layer_count: int | None = None) -> None:
         self.model = model
         self.available_layer_count = available_layer_count
+        self._use_cuda_autocast = False
 
     def infer(self, tokens: Any, *, layer_index: int | Sequence[int] | None = None) -> Any:
         """Run Hugging Face ESM-C inference and return transformer-layer states."""
@@ -215,7 +217,8 @@ class EsmcModelAdapter(ModelAdapter):
 
         total = self._total_layers()
         requested = _resolve_requested_layers(layer_index, available_layer_count=total)
-        with torch.inference_mode():
+        autocast = torch.autocast("cuda", dtype=torch.bfloat16) if self._use_cuda_autocast else nullcontext()
+        with torch.inference_mode(), autocast:
             output = self.model(
                 input_ids=token_map["input_ids"],
                 attention_mask=token_map["attention_mask"],
@@ -638,16 +641,36 @@ class EsmcEmbeddingGenerator(HfEsmEmbeddingGenerator):
             model_adapter_cls=EsmcModelAdapter,
             postprocessor_adapter_cls=EsmcPostprocessor,
         )
-        if self.model_metadata.parameters is not None:
-            self.model_metadata.parameters["layer_indexing"] = "hf_hidden_states_0_is_embedding_esmc_layers_skip_embedding"
-        hf_model = getattr(self.model, "model", None)
-        if model is None and isinstance(getattr(hf_model, "esmc", None), _PureEsmcBackbone):
-            # transformers silently random-initialises weights whose names do not match; reload them explicitly.
+        adapter = cast(EsmcModelAdapter, self.model)
+        model_parameters = self.model_metadata.parameters
+        if model_parameters is not None:
+            model_parameters["layer_indexing"] = "hf_hidden_states_0_is_embedding_esmc_layers_skip_embedding"
+        if model is None and isinstance(getattr(adapter.model, "esmc", None), _PureEsmcBackbone):
+            # Load the converted weights before applying the reference precision policy.
             layout = load_esmc_checkpoint_into_model(
-                hf_model, _read_esmc_checkpoint(model_reference, from_pretrained_kwargs)
+                adapter.model, _read_esmc_checkpoint(model_reference, from_pretrained_kwargs)
             )
-            if self.model_metadata.parameters is not None:
-                self.model_metadata.parameters["checkpoint_layout"] = layout
+            if model_parameters is not None:
+                model_parameters["checkpoint_layout"] = layout
+
+        config = getattr(adapter.model, "config", None)
+        use_reference_precision = (
+            model is None
+            and dtype is None
+            and str(device).split(":", 1)[0] == "cuda"
+            and getattr(config, "d_model", None) == 1152
+            and getattr(config, "n_layers", None) == 36
+            and not {"dtype", "torch_dtype", "device_map", "quantization_config"}.intersection(from_pretrained_kwargs or {})
+        )
+        if use_reference_precision:
+            # The SDK rounds the 600M weights and rotary frequencies to BF16 on CUDA.
+            # PIS promotes them to FP32 again before the SDK runs BF16 autocast.
+            adapter.model.bfloat16().float()
+            adapter._use_cuda_autocast = True
+            # The reference SDK executes ESM-C one sequence at a time.
+            self._infer_one_sequence_at_a_time = True
+            if model_parameters is not None:
+                model_parameters["precision_policy"] = "bf16_rounded_fp32_with_bf16_autocast"
 
     def generate(
         self,

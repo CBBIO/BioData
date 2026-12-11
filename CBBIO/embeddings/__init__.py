@@ -176,6 +176,9 @@ class PostprocessorAdapter(ABC):
 class EmbeddingGenerator:
     """Adapter-orchestrated embedding generator without persistence side effects."""
 
+    _mean_pool_in_model_dtype = False
+    _infer_one_sequence_at_a_time = False
+
     @classmethod
     def from_pretrained(
         cls,
@@ -452,15 +455,19 @@ class EmbeddingGenerator:
                     }
                 )
 
-        if prepared_records:
+        if self._infer_one_sequence_at_a_time:
+            inference_batches = ([record] for record in prepared_records)
+        else:
+            inference_batches = iter([prepared_records] if prepared_records else [])
+        for inference_batch in inference_batches:
             try:
-                prepared_sequences = [prepared for _, _, prepared in prepared_records]
+                prepared_sequences = [prepared for _, _, prepared in inference_batch]
                 tokenized = self.tokenizer.tokenize_many(prepared_sequences)
                 model_output = self.model.infer(tokenized, layer_index=layer_index)
                 self._append_batched_layer_output_records(
                     result,
                     model_output=model_output,
-                    prepared_records=prepared_records,
+                    prepared_records=inference_batch,
                     pooler=pooler,
                     missing_layers_error=missing_layers_error,
                 )
@@ -468,7 +475,7 @@ class EmbeddingGenerator:
                 normalized_exc = _normalize_generation_exception(exc)
                 if fail_fast:
                     raise normalized_exc
-                for index, normalized, _prepared in prepared_records:
+                for index, normalized, _prepared in inference_batch:
                     result.errors.append(
                         {
                             "index": index,
@@ -477,6 +484,9 @@ class EmbeddingGenerator:
                             "message": str(normalized_exc),
                         }
                     )
+
+        if self._infer_one_sequence_at_a_time:
+            result.records.sort(key=lambda record: record.layer_index)
 
         resolved_layers = sorted({int(record.layer_index) for record in result.records}) or None
         model_metadata_obj = getattr(self, "model_metadata", None)
@@ -507,14 +517,16 @@ class EmbeddingGenerator:
         pooler: Any | None,
         missing_layers_error: str,
     ) -> None:
-        from .utils.pooler import materialize_embedding_payload, resolve_pooler
+        from .utils.pooler import MeanPooler, materialize_embedding_payload, resolve_pooler
 
         resolved_pooler = resolve_pooler(pooler)
+        use_model_dtype = self._mean_pool_in_model_dtype and type(resolved_pooler) is MeanPooler
         model_output_map = cast(Dict[str, Any], model_output) if isinstance(model_output, dict) else None
         layers_obj_raw = model_output_map.get("layers") if model_output_map is not None else None
         if not isinstance(layers_obj_raw, dict):
             raise EmbeddingBackendError(missing_layers_error)
         layers_obj = cast(Dict[int, Any], layers_obj_raw)
+        mask_dtype = model_output_map.get("pooling_mask_dtype") if model_output_map is not None else None
         spans, explicit_spans = _sample_spans_from_model_output(
             model_output_map,
             sample_count=len(prepared_records),
@@ -544,7 +556,12 @@ class EmbeddingGenerator:
                         singleton_count=len(prepared_records),
                         explicit_spans=explicit_spans,
                     )
-                    payload = resolved_pooler(sample_tensor) if resolved_pooler is not None else sample_tensor
+                    if use_model_dtype:
+                        payload = _mean_pool_with_mask(
+                            layer_tensor, row_index, start, end, sample_tensor, resolved_pooler, mask_dtype
+                        )
+                    else:
+                        payload = resolved_pooler(sample_tensor) if resolved_pooler is not None else sample_tensor
                 embedding, shape = materialize_embedding_payload(payload)
                 result.records.append(
                     EmbeddingRecord(
@@ -969,6 +986,20 @@ def _slice_batched_layer_tensor(
             return layer_tensor[row_index, start:end]
         return layer_tensor[start:end]
     return layer_tensor[row_index, start:end]
+
+
+def _mean_pool_with_mask(
+    layer_tensor: Any, row_index: int, start: int, end: int, sample_tensor: Any, pooler: Any, mask_dtype: Any
+) -> Any:
+    import torch
+
+    if not isinstance(layer_tensor, getattr(torch, "Tensor", ())) or layer_tensor.ndim != 3 or end <= start:
+        return pooler(sample_tensor)
+    sample = layer_tensor[row_index : row_index + 1]
+    # Match the masked sum and division used to generate FANTASIA reference vectors.
+    mask = torch.zeros_like(sample[:, :, :1], dtype=mask_dtype)
+    mask[:, start:end] = 1
+    return ((sample * mask).sum(dim=1) / mask.sum(dim=1))[0]
 
 
 def _slice_batched_cls_tensor(
