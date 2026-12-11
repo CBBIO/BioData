@@ -211,24 +211,53 @@ class SearchService:
         )
         manager = self._client._index_manager
         scorer = getattr(manager, "_exact_store_candidate_distances", None)
-        if exact_store is None or not callable(scorer):
+        grouped_scorer = getattr(manager, "_exact_store_grouped_candidate_distances", None)
+        if exact_store is None or (not callable(scorer) and not callable(grouped_scorer)):
             return _canonicalize_neighbor_groups(grouped, k=k)
-        canonical_groups: Dict[str, List[Neighbor]] = {}
-        for query_id, neighbors in grouped.items():
-            query_id_str = str(query_id)
-            query_vector = query_embeddings.get(query_id_str)
-            if query_vector is None:
-                canonical_groups[query_id_str] = _canonicalize_neighbor_groups({query_id_str: neighbors}, k=k)[query_id_str]
-                continue
-            distances = cast(
-                Mapping[str, float],
-                scorer(
+        query_vectors_by_id = {
+            str(query_id): query_vector
+            for query_id, query_vector in query_embeddings.items()
+            if str(query_id) in grouped
+        }
+        candidate_ids_by_query = {
+            str(query_id): [neighbor.protein_id for neighbor in neighbors]
+            for query_id, neighbors in grouped.items()
+            if str(query_id) in query_vectors_by_id
+        }
+        grouped_distances: Mapping[str, Mapping[str, float]] = {}
+        if callable(grouped_scorer):
+            grouped_distances = cast(
+                Mapping[str, Mapping[str, float]],
+                grouped_scorer(
                     exact_store,
-                    query_vector,
-                    [neighbor.protein_id for neighbor in neighbors],
+                    query_vectors_by_id,
+                    candidate_ids_by_query,
                     metric=metric,
                 ),
             )
+        canonical_groups: Dict[str, List[Neighbor]] = {}
+        for query_id, neighbors in grouped.items():
+            query_id_str = str(query_id)
+            query_vector = query_vectors_by_id.get(query_id_str)
+            if query_vector is None:
+                canonical_groups[query_id_str] = _canonicalize_neighbor_groups({query_id_str: neighbors}, k=k)[query_id_str]
+                continue
+            distances = grouped_distances.get(query_id_str)
+            if distances is None:
+                if not callable(scorer):
+                    canonical_groups[query_id_str] = _canonicalize_neighbor_groups({query_id_str: neighbors}, k=k)[
+                        query_id_str
+                    ]
+                    continue
+                distances = cast(
+                    Mapping[str, float],
+                    scorer(
+                        exact_store,
+                        query_vector,
+                        [neighbor.protein_id for neighbor in neighbors],
+                        metric=metric,
+                    ),
+                )
             canonical_groups[query_id_str] = [
                 Neighbor(
                     protein_id=protein_id,
