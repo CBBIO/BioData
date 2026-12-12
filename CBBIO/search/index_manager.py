@@ -30,6 +30,8 @@ IndexState = Literal["missing", "current", "stale", "invalid"]
 _MANIFEST_FORMAT_VERSION = 1
 _SAFE_PATH_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 _VALID_METRICS = {"l2", "cosine", "inner_product"}
+_SQLITE_IN_QUERY_BATCH_SIZE = 900
+_CANONICAL_DISTANCE_MAX_CANDIDATE_IDS = 10_000
 
 
 class SearchIndexError(BioDataError):
@@ -854,6 +856,174 @@ class IndexManager:
             for protein_id in candidate_ids
             if protein_id in minimum_distances
         }
+
+    def _exact_store_grouped_candidate_distances(
+        self,
+        inspection: ExactStoreInspection,
+        query_vectors: Mapping[str, Any],
+        protein_ids_by_query: Mapping[str, Iterable[str]],
+        *,
+        metric: DistanceMetric,
+    ) -> dict[str, dict[str, float]]:
+        """Compute canonical distances for query groups with one exact-store reader."""
+        if inspection.state != "current" or inspection.manifest is None:
+            raise SearchIndexError("A current exact-store inspection is required to score candidates.")
+        np = _import_numpy()
+        manifest = inspection.manifest
+        candidate_ids_by_query = {
+            str(query_id): list(dict.fromkeys(str(protein_id) for protein_id in protein_ids))
+            for query_id, protein_ids in protein_ids_by_query.items()
+            if str(query_id) in query_vectors
+        }
+        empty_query_ids = [query_id for query_id, candidate_ids in candidate_ids_by_query.items() if not candidate_ids]
+        candidate_ids_by_query = {
+            query_id: candidate_ids for query_id, candidate_ids in candidate_ids_by_query.items() if candidate_ids
+        }
+        if not candidate_ids_by_query:
+            return {query_id: {} for query_id in empty_query_ids}
+        prepared_queries: dict[str, Any] = {}
+        for query_id in candidate_ids_by_query:
+            query = as_numpy_matrix([query_vectors[query_id]]).reshape(-1).astype(np.float16).astype(np.float64)
+            if int(query.shape[0]) != manifest.dimension:
+                raise SearchIndexError(
+                    f"Exact-store query dimension must be {manifest.dimension}, got {int(query.shape[0])}."
+                )
+            prepared_queries[query_id] = query
+
+        all_candidate_ids = list(
+            dict.fromkeys(
+                protein_id
+                for candidate_ids in candidate_ids_by_query.values()
+                for protein_id in candidate_ids
+            )
+        )
+        protein_row_indices: dict[str, list[int]] = {}
+        with sqlite3.connect(inspection.artifact.metadata_path) as connection:
+            for start in range(0, len(all_candidate_ids), _SQLITE_IN_QUERY_BATCH_SIZE):
+                identifiers = all_candidate_ids[start : start + _SQLITE_IN_QUERY_BATCH_SIZE]
+                placeholders = ", ".join("?" for _ in identifiers)
+                rows = connection.execute(
+                    "SELECT protein_id, row_index FROM vector_rows "
+                    f"WHERE protein_id IN ({placeholders}) "
+                    "ORDER BY row_index, protein_id",
+                    identifiers,
+                )
+                for protein_id, row_index in rows:
+                    protein_row_indices.setdefault(str(protein_id), []).append(int(row_index))
+
+            matrix = np.memmap(
+                inspection.artifact.vectors_path,
+                dtype=np.float16,
+                mode="r",
+                shape=(manifest.vector_count, manifest.dimension),
+            )
+            distances_by_query: dict[str, dict[str, float]] = {query_id: {} for query_id in empty_query_ids}
+            pending_query_ids: list[str] = []
+            pending_candidate_ids = 0
+            for query_id, candidate_ids in candidate_ids_by_query.items():
+                if (
+                    pending_query_ids
+                    and pending_candidate_ids + len(candidate_ids) > _CANONICAL_DISTANCE_MAX_CANDIDATE_IDS
+                ):
+                    distances_by_query.update(
+                        self._score_exact_store_candidate_group(
+                            matrix,
+                            prepared_queries,
+                            candidate_ids_by_query,
+                            protein_row_indices,
+                            pending_query_ids,
+                            metric=metric,
+                        )
+                    )
+                    pending_query_ids = []
+                    pending_candidate_ids = 0
+                pending_query_ids.append(query_id)
+                pending_candidate_ids += len(candidate_ids)
+            if pending_query_ids:
+                distances_by_query.update(
+                    self._score_exact_store_candidate_group(
+                        matrix,
+                        prepared_queries,
+                        candidate_ids_by_query,
+                        protein_row_indices,
+                        pending_query_ids,
+                        metric=metric,
+                    )
+                )
+        return distances_by_query
+
+    @staticmethod
+    def _score_exact_store_candidate_group(
+        matrix: Any,
+        prepared_queries: Mapping[str, Any],
+        candidate_ids_by_query: Mapping[str, list[str]],
+        protein_row_indices: Mapping[str, list[int]],
+        query_ids: Iterable[str],
+        *,
+        metric: DistanceMetric,
+    ) -> dict[str, dict[str, float]]:
+        """Score a bounded set of candidate groups from one exact-store matrix."""
+        np = _import_numpy()
+        query_id_values = list(query_ids)
+        row_indices = sorted(
+            {
+                row_index
+                for query_id in query_id_values
+                for protein_id in candidate_ids_by_query[query_id]
+                for row_index in protein_row_indices.get(protein_id, [])
+            }
+        )
+        if not row_indices:
+            return {query_id: {} for query_id in query_id_values}
+        vectors = np.asarray(matrix[np.asarray(row_indices, dtype=np.int64)], dtype=np.float64)
+        row_positions = {row_index: position for position, row_index in enumerate(row_indices)}
+        vector_norms: Any = np.linalg.norm(vectors, axis=1) if metric == "cosine" else None
+        distances_by_query: dict[str, dict[str, float]] = {}
+        for query_id in query_id_values:
+            query = prepared_queries[query_id]
+            candidate_ids = candidate_ids_by_query[query_id]
+            candidate_row_positions = [
+                row_positions[row_index]
+                for protein_id in candidate_ids
+                for row_index in protein_row_indices.get(protein_id, [])
+            ]
+            candidate_protein_ids = [
+                protein_id
+                for protein_id in candidate_ids
+                for _ in protein_row_indices.get(protein_id, [])
+            ]
+            if not candidate_row_positions:
+                distances_by_query[query_id] = {}
+                continue
+            positions = np.asarray(candidate_row_positions, dtype=np.int64)
+            candidate_vectors = vectors[positions]
+            if metric == "cosine":
+                assert vector_norms is not None
+                query_norm = float(np.linalg.norm(query))
+                denominators = vector_norms[positions] * query_norm
+                similarities = np.divide(
+                    candidate_vectors @ query,
+                    denominators,
+                    out=np.zeros(len(positions), dtype=np.float64),
+                    where=denominators != 0.0,
+                )
+                distances = np.clip(1.0 - similarities, 0.0, 2.0)
+            elif metric == "l2":
+                distances = np.linalg.norm(candidate_vectors - query, axis=1)
+            else:
+                distances = -(candidate_vectors @ query)
+            minimum_distances: dict[str, float] = {}
+            for protein_id, distance in zip(candidate_protein_ids, distances, strict=True):
+                value = float(distance)
+                current = minimum_distances.get(protein_id)
+                if current is None or value < current:
+                    minimum_distances[protein_id] = value
+            distances_by_query[query_id] = {
+                protein_id: minimum_distances[protein_id]
+                for protein_id in candidate_ids
+                if protein_id in minimum_distances
+            }
+        return distances_by_query
 
     def inspect(self, key: IndexKey, *, source_revision: str | None = None) -> IndexInspection:
         """Report whether the requested index exists and matches its source revision."""

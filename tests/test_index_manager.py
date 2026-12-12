@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -12,6 +13,7 @@ from CBBIO import (
     IndexKey,
     IndexManager,
     IndexVectorBatch,
+    SearchIndexError,
     SearchIndexStaleError,
 )
 
@@ -439,3 +441,109 @@ def test_exact_store_candidate_distances_uses_the_nearest_copy_per_protein(tmp_p
 
     assert distances["P1"] == pytest.approx(0.0)
     assert distances["P2"] > distances["P1"]
+
+
+def test_exact_store_grouped_candidate_distances_match_individual_scores(tmp_path: Path) -> None:
+    numpy = pytest.importorskip("numpy")
+    key = IndexKey(
+        database_label="test-database",
+        embedding_type_id=3,
+        layer_index=0,
+        metric="cosine",
+        dimension=2,
+    )
+    manager = IndexManager(tmp_path)
+    vectors = numpy.asarray(
+        [[1.0, 0.0], [0.8, 0.2], [0.0, 1.0], [0.5, 0.5]],
+        dtype=numpy.float32,
+    )
+
+    def _source() -> Iterable[ExactVectorBatch]:
+        return [
+            ExactVectorBatch(
+                sequence_ids=[11, 12, 13, 14],
+                protein_ids=["P1", "P1", "P2", "P3"],
+                vectors=vectors,
+            )
+        ]
+
+    manager.build_exact_store(key, _source, source_revision="4")
+    inspection = manager.load_exact_store(
+        database_label="test-database",
+        embedding_type_id=3,
+        layer_index=0,
+        source_revision="4",
+    )
+    query_vectors = {"Q1": vectors[0], "Q2": vectors[2]}
+    candidate_ids_by_query = {"Q1": ["P3", "P1", "P2"], "Q2": ["P1", "P2"]}
+
+    grouped_distances = manager._exact_store_grouped_candidate_distances(
+        inspection,
+        query_vectors,
+        candidate_ids_by_query,
+        metric="cosine",
+    )
+
+    for query_id, candidate_ids in candidate_ids_by_query.items():
+        individual_distances = manager._exact_store_candidate_distances(
+            inspection,
+            query_vectors[query_id],
+            candidate_ids,
+            metric="cosine",
+        )
+        assert grouped_distances[query_id] == pytest.approx(individual_distances)
+
+
+def _build_two_dimensional_exact_store(tmp_path: Path) -> tuple[IndexManager, Any]:
+    numpy = pytest.importorskip("numpy")
+    key = IndexKey(
+        database_label="test-database",
+        embedding_type_id=3,
+        layer_index=0,
+        metric="cosine",
+        dimension=2,
+    )
+    manager = IndexManager(tmp_path)
+    vectors = numpy.asarray([[1.0, 0.0], [0.0, 1.0]], dtype=numpy.float32)
+
+    def _source() -> Iterable[ExactVectorBatch]:
+        return [ExactVectorBatch(sequence_ids=[11, 12], protein_ids=["P1", "P2"], vectors=vectors)]
+
+    manager.build_exact_store(key, _source, source_revision="1")
+    inspection = manager.load_exact_store(
+        database_label="test-database",
+        embedding_type_id=3,
+        layer_index=0,
+        source_revision="1",
+    )
+    return manager, inspection
+
+
+def test_exact_store_grouped_candidate_distances_rejects_wrong_query_dimension_without_stored_candidates(
+    tmp_path: Path,
+) -> None:
+    manager, inspection = _build_two_dimensional_exact_store(tmp_path)
+
+    with pytest.raises(SearchIndexError, match="query dimension must be 2, got 3"):
+        manager._exact_store_grouped_candidate_distances(
+            inspection,
+            {"Q1": [1.0, 0.0, 0.0]},
+            {"Q1": ["MISSING"]},
+            metric="cosine",
+        )
+
+
+def test_exact_store_grouped_candidate_distances_returns_empty_scores_for_queries_without_candidates(
+    tmp_path: Path,
+) -> None:
+    manager, inspection = _build_two_dimensional_exact_store(tmp_path)
+
+    distances = manager._exact_store_grouped_candidate_distances(
+        inspection,
+        {"Q1": [1.0, 0.0, 0.0], "Q2": [1.0, 0.0]},
+        {"Q1": [], "Q2": ["P1"]},
+        metric="cosine",
+    )
+
+    assert distances["Q1"] == {}
+    assert distances["Q2"]["P1"] == pytest.approx(0.0)

@@ -757,6 +757,45 @@ def test_external_exact_search_uses_exact_store_distances_for_canonical_ranking(
     assert grouped["external"][0].distance == pytest.approx(0.100003)
 
 
+def test_external_exact_search_batches_canonical_distance_scoring() -> None:
+    responses = [
+        _Response(),
+        _Response(all=[("external_1", "Z", 0, 0.1), ("external_2", "A", 0, 0.1)]),
+        _Response(one={"vector_count": 2, "max_sequence_id": 2}),
+    ]
+    client, _ = _client_with_fake_conn(responses)
+    inspection = types.SimpleNamespace(state="current", manifest=types.SimpleNamespace(vector_count=2, dimension=2))
+
+    class _ExactStoreManager:
+        def load_exact_store(self, **kwargs: Any) -> Any:
+            return inspection
+
+        def _exact_store_grouped_candidate_distances(
+            self,
+            _inspection: Any,
+            query_vectors: Dict[str, List[float]],
+            candidate_ids_by_query: Dict[str, List[str]],
+            **kwargs: Any,
+        ) -> Dict[str, Dict[str, float]]:
+            assert query_vectors == {"external_1": [0.1, 0.2], "external_2": [0.3, 0.4]}
+            assert candidate_ids_by_query == {"external_1": ["Z"], "external_2": ["A"]}
+            return {"external_1": {"Z": 0.2}, "external_2": {"A": 0.3}}
+
+    client.configure_persistent_index(cast(Any, _ExactStoreManager()), database_label="test-database")
+
+    grouped = client.find_nearest_neighbors_for_embeddings(
+        {"external_1": [0.1, 0.2], "external_2": [0.3, 0.4]},
+        embedding_type_id=3,
+        layer_index=0,
+        k=1,
+        metric="cosine",
+        backend="pgvector",
+    )
+
+    assert grouped["external_1"][0].distance == pytest.approx(0.2)
+    assert grouped["external_2"][0].distance == pytest.approx(0.3)
+
+
 def test_find_nearest_neighbors_for_embeddings_rejects_invalid_k() -> None:
     client, _ = _client_with_fake_conn([])
 
